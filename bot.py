@@ -273,6 +273,8 @@ def main():
     app.add_handler(CommandHandler("approve", approve_cmd, filters=filters.ChatType.PRIVATE))
     app.add_handler(CommandHandler("reject", reject_cmd, filters=filters.ChatType.PRIVATE))
     app.add_handler(CommandHandler("reports", reports_cmd, filters=filters.ChatType.PRIVATE))
+        from anonymous import install
+    install(app, db, approved, is_admin)
     app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, group_guard))
     app.add_error_handler(error_handler)
     log.info("LanguageChatBot is starting...")
