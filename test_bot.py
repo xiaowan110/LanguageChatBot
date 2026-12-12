@@ -71,7 +71,16 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.errors, [])
         return [(p["chat_id"], p["text"]) for name, p in self.calls if name == "sendMessage"]
 
+    async def profile(self, uid, gender="m", prefer="any"):
+        await self.send(uid, "/start")
+        await self.send(uid, "我的性别", callback="gender:" + gender)
+        await self.send(uid, "性别筛选", callback="prefer:" + prefer)
+        self.assertEqual(bot.get_user(uid)["gender"], gender)
+        self.assertEqual(bot.get_user(uid)["desired_gender"], prefer)
+
     async def pair(self):
+        await self.profile(1, "m")
+        await self.profile(2, "f")
         await self.send(1, "/find")
         replies = await self.send(2, "🔍 开始匹配")
         self.assertEqual({u for u, t in replies if "匹配成功" in t}, {1, 2})
@@ -80,11 +89,107 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         replies = await self.send(1, "/start")
         self.assertTrue(bot.approved(1))
         self.assertIn("注册成功", replies[0][1])
-        self.assertIn("开始匹配", str(self.calls[-1][1]["reply_markup"]))
+        self.assertIn("gender:m", str(self.calls[-1][1]["reply_markup"]))
+        self.assertIn("gender:f", str(self.calls[-1][1]["reply_markup"]))
         self.assertEqual(len(replies), 1)
         before = bot.get_user(1)["joined_at"]
         await self.send(1, "/start")
         self.assertEqual(before, bot.get_user(1)["joined_at"])
+
+    async def test_gender_required_and_menu(self):
+        for text in ("/start", "/find", "/same", "/next", "/filter", "🔍 开始匹配", "你好"):
+            self.assertIn("请选择自己的性别", (await self.send(1, text))[0][1])
+        await self.send(1, "选", callback="prefer:f")
+        self.assertEqual(bot.get_user(1)["desired_gender"], "any")
+        await self.send(1, "选", callback="gender:f")
+        markup = str(self.calls[-1][1]["reply_markup"])
+        for value in ("m", "f", "any"):
+            self.assertIn("prefer:" + value, markup)
+        await self.send(1, "选", callback="prefer:m")
+        for label in ("开始匹配", "我的性别", "性别筛选"):
+            self.assertIn(label, str(self.calls[-1][1]["reply_markup"]))
+        bot.init_db()
+        replies = await self.send(1, "/start")
+        self.assertIn("我的性别 · 女", replies[0][1])
+        self.assertIn("想匹配 · 男生", replies[0][1])
+
+    async def test_old_account(self):
+        with bot.db() as c:
+            c.execute("INSERT INTO users (user_id,language,approved,joined_at) VALUES(6,'en',1,'old')")
+        self.assertIn("请选择自己的性别", (await self.send(6, "/find"))[0][1])
+        await self.profile(6, "f")
+        self.assertEqual(bot.get_user(6)["language"], "en")
+        self.assertEqual(bot.get_user(6)["joined_at"], "old")
+
+    async def test_admin_list_does_not_include_gender(self):
+        await self.profile(1, "f", "m")
+        response = (await self.send(90, "/users"))[0][1]
+        self.assertIn("User1 | ID: 1", response)
+        self.assertNotIn("女", response)
+        self.assertNotIn("男", response)
+
+    async def test_matching_matrix_both_directions(self):
+        import asyncio
+        from itertools import product
+        for a, b, x, y in product("mf", "mf", ("m","f","any"), ("m","f","any")):
+            await asyncio.sleep(0)
+            with self.subTest(a=a, b=b, x=x, y=y):
+                await self.profile(1, a, x)
+                await self.profile(2, b, y)
+                await self.send(1, "/find")
+                replies = await self.send(2, "/find")
+                expected = (x == "any" or x == b) and (y == "any" or y == a)
+                if expected:
+                    self.assertEqual({i for i,t in replies if "匹配成功" in t}, {1, 2})
+                else:
+                    self.assertEqual(len(replies), 1)
+                    self.assertIn("正在等待", replies[0][1])
+                await self.send(1, "/stop")
+                await self.send(2, "/stop")
+
+    async def test_waiting_preference_changes(self):
+        await self.profile(1, "m", "f")
+        await self.profile(2, "m")
+        await self.send(1, "/find")
+        self.assertIn("正在等待", (await self.send(2, "/find"))[0][1])
+        await self.send(1, "🎯 性别筛选")
+        replies = await self.send(1, "修改", callback="prefer:any")
+        self.assertEqual({i for i,t in replies if "匹配成功" in t}, {1, 2})
+
+    async def test_change_during_chat_and_next(self):
+        await self.pair()
+        for text in ("👤 我的性别", "🎯 性别筛选", "/gender", "/filter"):
+            self.assertEqual([i for i,_ in await self.send(1, text)], [1])
+        await self.send(1, "修改", callback="prefer:f")
+        self.assertEqual(await self.send(1, "仍在聊天"), [(2, "仍在聊天")])
+        await self.send(1, "/next")
+        await self.profile(3, "m")
+        self.assertIn("正在等待", (await self.send(3, "/find"))[0][1])
+        await self.profile(4, "f", "m")
+        await self.send(3, "/stop")
+        self.assertIn("匹配成功", (await self.send(4, "/find"))[0][1])
+        self.assertEqual(await self.send(4, "hi"), [(1, "hi")])
+
+    async def test_language_and_gender_both_required(self):
+        for uid, gender, lang in [(1, "m", "zh"), (2, "f", "en"), (3, "m", "zh"), (4, "f", "zh")]:
+            await self.profile(uid, gender, {1: "f", 3: "m"}.get(uid, "any"))
+            await self.send(uid, "语言", callback="lang:" + lang)
+            replies = await self.send(uid, "/same")
+            if uid != 4:
+                self.assertIn("正在等待", replies[0][1])
+            else:
+                self.assertEqual({i for i,t in replies if "匹配成功" in t}, {1, 4})
+
+    async def test_invalid_or_disabled_choices(self):
+        await self.profile(1)
+        await self.send(1, "选", callback="gender:invalid")
+        await self.send(1, "选", group=True, callback="gender:f")
+        self.assertEqual(bot.get_user(1)["gender"], "m")
+        await self.send(90, "/reject 1")
+        await self.send(1, "选", callback="gender:f")
+        await self.send(1, "选", callback="prefer:m")
+        self.assertEqual(bot.get_user(1)["gender"], "m")
+        self.assertEqual(bot.get_user(1)["desired_gender"], "any")
 
     async def test_relay_is_plain_text_both_ways(self):
         await self.pair()
@@ -93,6 +198,8 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.send(1, "Hi!"), [(2, "Hi!")])
 
     async def test_language(self):
+        for uid in (1, 2, 3):
+            await self.profile(uid)
         self.assertIn("/language", (await self.send(1, "/same"))[0][1])
         for uid, lang in [(1, "zh"), (2, "en"), (3, "zh")]:
             await self.send(uid, "/language")
@@ -107,6 +214,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_next_stop(self):
         await self.pair()
+        await self.profile(3)
         await self.send(1, "⏭ 换人")
         self.assertIn("正在等待", (await self.send(2, "/find"))[0][1])
         self.assertIn("匹配成功", (await self.send(3, "/find"))[0][1])
@@ -159,11 +267,13 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
     async def test_fresh_database(self):
         with patch.object(bot, "DB_PATH", bot.DB_PATH + ".fresh"):
             bot.init_db()
-            await self.send(42, "/start")
+            await self.profile(42)
             self.assertTrue(bot.approved(42))
             self.assertIn("正在等待", (await self.send(42, "/find"))[0][1])
 
     async def test_pause_waiting_user(self):
+        await self.profile(1)
+        await self.profile(2)
         await self.send(1, "/find")
         await self.send(90, "/reject 1")
         await self.send(90, "/approve 1")

@@ -14,7 +14,7 @@ from telegram.ext import (
     ApplicationHandlerStop, MessageHandler, filters
 )
 
-from anonymous import install, keyboard
+from anonymous import install, keyboard, ask_gender, profile_summary
 
 load_dotenv()
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
@@ -64,6 +64,12 @@ def init_db():
                 joined_at TEXT NOT NULL
             )
         """)
+        # Keep existing profiles and moderation data on upgrades.
+        columns = {r["name"] for r in conn.execute("PRAGMA table_info(users)")}
+        if "gender" not in columns:
+            conn.execute("ALTER TABLE users ADD COLUMN gender TEXT")
+        if "desired_gender" not in columns:
+            conn.execute("ALTER TABLE users ADD COLUMN desired_gender TEXT NOT NULL DEFAULT 'any'")
         conn.execute("""
             CREATE TABLE IF NOT EXISTS reports (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -116,9 +122,13 @@ async def register_private(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    profile = get_user(update.effective_user.id)
+    if not profile["gender"]:
+        await ask_gender(update.message, "注册成功！")
+        return
     text = (
-        "注册成功，可以开始匹配了！\n"
-        "点「🔍 开始匹配」随机找人，或先用 /language 选语言，再点「🌐 同语言匹配」。\n"
+        profile_summary(profile) + "\n"
+        "点击「🔍 开始匹配」找人，或先用 /language 选语言，再点「🌐 同语言匹配」。\n"
         "仅支持文字。对方看不到你的账号。聊天并非端到端加密，请勿发送个人信息。"
     )
     if is_admin(update.effective_user.id):
@@ -131,7 +141,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "/start 自动注册并打开菜单\n/menu 显示菜单\n"
+        "/start 注册或查看设置\n/menu 显示菜单\n"
+        "/gender 设置我的性别\n/filter 按性别筛选\n"
         "/find 随机匹配\n/language 选择语言\n/same 同语言匹配\n"
         "/next 换人\n/stop 结束聊天或取消等待\n/block 屏蔽对方\n"
         "/reportpartner 举报并屏蔽对方\n/report 问题描述 提交反馈\n"
@@ -311,7 +322,7 @@ def build_app():
     app.add_handler(CommandHandler("approve", approve_cmd, filters=filters.ChatType.PRIVATE & filters.UpdateType.MESSAGE))
     app.add_handler(CommandHandler("reject", reject_cmd, filters=filters.ChatType.PRIVATE & filters.UpdateType.MESSAGE))
     app.add_handler(CommandHandler("reports", reports_cmd, filters=filters.ChatType.PRIVATE & filters.UpdateType.MESSAGE))
-    app.bot_data["leave_chat"] = install(app, db, approved, is_admin)
+    app.bot_data["leave_chat"] = install(app, db, get_user, is_admin)
     app.add_handler(MessageHandler(filters.ChatType.GROUPS & ~filters.COMMAND, group_guard))
     app.add_error_handler(error_handler)
     return app

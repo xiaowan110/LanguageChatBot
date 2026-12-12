@@ -1,16 +1,45 @@
 import random
 from datetime import datetime, timezone
 
-from telegram import ReplyKeyboardMarkup
-from telegram.ext import CommandHandler, MessageHandler, filters
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup
+from telegram.ext import CallbackQueryHandler, CommandHandler, MessageHandler, filters
 from telegram.error import TelegramError
 
 keyboard = ReplyKeyboardMarkup(
-    [["🔍 开始匹配", "🌐 同语言匹配"], ["⏭ 换人", "❌ 结束聊天"], ["🚫 屏蔽", "⚠️ 举报"]],
+    [["🔍 开始匹配", "🌐 同语言匹配"], ["👤 我的性别", "🎯 性别筛选"],
+     ["⏭ 换人", "❌ 结束聊天"], ["🚫 屏蔽", "⚠️ 举报"]],
     resize_keyboard=True
 )
 
-def install(app, db, approved, is_admin):
+GENDERS = {"m": "男", "f": "女"}
+PREFERENCES = {"any": "不限", "m": "男生", "f": "女生"}
+
+
+def choices(key, options):
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton(label, callback_data=f"{key}:{code}")
+        for code, label in options.items()
+    ]])
+
+
+def profile_summary(row):
+    return (f"我的性别 · {GENDERS.get(row['gender'], '未填写')}\n"
+            f"想匹配 · {PREFERENCES[row['desired_gender']]}")
+
+
+def compatible(a, b):
+    return (a["desired_gender"] in ("any", b["gender"])
+            and b["desired_gender"] in ("any", a["gender"]))
+
+
+async def ask_gender(msg, intro=""):
+    await msg.reply_text(
+        intro + "请选择自己的性别。\n性别由本人填写，可随时修改。对方可能通过筛选推断你填写的性别。",
+        reply_markup=choices("gender", GENDERS),
+    )
+
+
+def install(app, db, get_user, is_admin):
     waiting = {}
     partners = {}
     last = {}
@@ -18,13 +47,8 @@ def install(app, db, approved, is_admin):
     with db() as conn:
         conn.execute("CREATE TABLE IF NOT EXISTS blocks (owner INTEGER, target INTEGER, PRIMARY KEY(owner,target))")
 
-    def allowed(uid):
-        return is_admin(uid) or approved(uid)
-
-    def language(uid):
-        with db() as conn:
-            row = conn.execute("SELECT language FROM users WHERE user_id=?", (uid,)).fetchone()
-        return row[0] if row else None
+    def allowed(row):
+        return row is not None and (row["approved"] or is_admin(row["user_id"]))
 
     def blocked(a, b):
         with db() as conn:
@@ -48,34 +72,99 @@ def install(app, db, approved, is_admin):
         return other
 
     async def menu(update, ctx):
-        await update.effective_message.reply_text(
-            "匿名聊天菜单。仅支持文字。不要分享个人信息。对方看不到你的账号，但机器人服务并非端到端加密。", reply_markup=keyboard
+        msg = update.effective_message
+        row = get_user(update.effective_user.id)
+        if row["gender"] not in GENDERS:
+            await ask_gender(msg)
+            return
+        await msg.reply_text(
+            profile_summary(row) + "\n点「🔍 开始匹配」找人，或先用 /language 选语言再同语言匹配。"
+            "\n仅支持文字。聊天并非端到端加密，请勿发送个人信息。", reply_markup=keyboard
         )
+
+    async def gender_cmd(update, ctx):
+        await ask_gender(update.effective_message)
+
+    async def filter_cmd(update, ctx):
+        row = get_user(update.effective_user.id)
+        if row["gender"] not in GENDERS:
+            await ask_gender(update.effective_message)
+            return
+        await update.effective_message.reply_text(
+            profile_summary(row) + "\n你想匹配谁？只有双方偏好都符合时才会配对。",
+            reply_markup=choices("prefer", PREFERENCES),
+        )
+
+    async def save_choice(update, ctx):
+        query = update.callback_query
+        uid = query.from_user.id
+        if (not query.message or query.message.chat.type != "private"
+                or query.message.chat.id != uid):
+            await query.answer("请在私聊中设置。")
+            return
+        row = get_user(uid)
+        if not allowed(row):
+            await query.answer("请先发送 /start 查看账号状态。", show_alert=True)
+            return
+        key, value = query.data.split(":", 1)
+        own = key == "gender"
+        if value not in (GENDERS if own else PREFERENCES):
+            await query.answer("选项无效，请重新打开菜单。")
+            return
+        if not own and row["gender"] not in GENDERS:
+            await query.answer()
+            await ask_gender(query.message)
+            return
+        await query.answer()
+        with db() as conn:
+            if own:
+                conn.execute("UPDATE users SET gender=? WHERE user_id=?", (value, uid))
+            else:
+                conn.execute("UPDATE users SET desired_gender=? WHERE user_id=?", (value, uid))
+        if own and not row["gender"]:
+            await query.edit_message_text(
+                f"我的性别 · {GENDERS[value]}\n你想匹配谁？\n双方偏好都符合时才会配对。",
+                reply_markup=choices("prefer", PREFERENCES),
+            )
+            return
+        saved = "我的性别已设为" + GENDERS[value] if own else "匹配偏好已设为" + PREFERENCES[value]
+        if uid in partners:
+            saved += "。下次匹配生效，当前聊天不受影响"
+        await query.edit_message_text(saved + "。")
+        if uid in waiting:
+            await match(update, ctx, waiting[uid])
+        elif uid not in partners:
+            await menu(update, ctx)
 
     async def match(update, ctx, same=False):
         uid = update.effective_user.id
         msg = update.effective_message
-        if not allowed(uid):
+        me = get_user(uid)
+        if not allowed(me):
             await msg.reply_text("账号不可用，请发送 /start 查看状态。")
             return
         if uid in partners:
             await msg.reply_text("你正在聊天，先结束或换人。")
             return
-        lang = language(uid)
+        if me["gender"] not in GENDERS:
+            await ask_gender(msg)
+            return
+        lang = me["language"]
         if same and not lang:
             await msg.reply_text("请先使用 /language 选择语言。")
             return
         waiting.pop(uid, None)
         candidates = []
         for other, same_other in list(waiting.items()):
-            if not allowed(other):
+            candidate = get_user(other)
+            if not allowed(candidate) or candidate["gender"] not in GENDERS:
                 waiting.pop(other, None)
                 continue
-            if other == uid or blocked(uid, other):
+            if not compatible(me, candidate) or blocked(uid, other):
                 continue
             if avoid.get(uid) == other or avoid.get(other) == uid:
                 continue
-            if (same or same_other) and (not lang or language(other) != lang):
+            if (same or same_other) and (not lang or candidate["language"] != lang):
                 continue
             candidates.append(other)
         random.shuffle(candidates)
@@ -91,7 +180,8 @@ def install(app, db, approved, is_admin):
                 await tell(ctx, other, "匹配中断，请重新匹配。")
                 return
         waiting[uid] = same
-        await msg.reply_text("正在等待聊天伙伴，点击结束聊天可取消。")
+        target = PREFERENCES[me["desired_gender"]]
+        await msg.reply_text(f"正在等待聊天伙伴（性别 · {target}）。点击结束聊天可取消。", reply_markup=keyboard)
 
     async def find(update, ctx):
         avoid.pop(update.effective_user.id, None)
@@ -135,7 +225,8 @@ def install(app, db, approved, is_admin):
         await block(update, ctx)
         await update.effective_message.reply_text("举报已提交管理员。")
 
-    actions = {"🔍 开始匹配": find, "🌐 同语言匹配": same_lang, "⏭ 换人": next_person,
+    actions = {"👤 我的性别": gender_cmd, "🎯 性别筛选": filter_cmd,
+               "🔍 开始匹配": find, "🌐 同语言匹配": same_lang, "⏭ 换人": next_person,
                "❌ 结束聊天": stop, "🚫 屏蔽": block, "⚠️ 举报": report_partner}
 
     async def relay(update, ctx):
@@ -148,17 +239,19 @@ def install(app, db, approved, is_admin):
             await actions[msg.text](update, ctx)
             return
         other = partners.get(uid)
-        if not allowed(uid) or (other is not None and not allowed(other)):
+        if not allowed(get_user(uid)) or (other is not None and not allowed(get_user(other))):
             await leave(ctx, uid)
             await msg.reply_text("聊天权限不可用。")
             return
         if other is None:
-            await msg.reply_text("点「🔍 开始匹配」寻找聊天伙伴。", reply_markup=keyboard)
+            await menu(update, ctx)
         elif not await tell(ctx, other, msg.text):
             await leave(ctx, uid)
             await msg.reply_text("消息未送达，聊天已结束。")
 
-    for command, handler in [("menu", menu), ("find", find), ("same", same_lang),
+    app.add_handler(CallbackQueryHandler(save_choice, pattern=r"^(gender|prefer):"))
+    for command, handler in [("gender", gender_cmd), ("filter", filter_cmd),
+                             ("menu", menu), ("find", find), ("same", same_lang),
                              ("next", next_person), ("stop", stop), ("block", block),
                              ("reportpartner", report_partner)]:
         app.add_handler(CommandHandler(command, handler, filters=filters.ChatType.PRIVATE & filters.UpdateType.MESSAGE))
