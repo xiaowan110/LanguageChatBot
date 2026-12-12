@@ -5,6 +5,11 @@ from telegram import ReplyKeyboardMarkup
 from telegram.ext import CommandHandler, MessageHandler, filters
 from telegram.error import TelegramError
 
+keyboard = ReplyKeyboardMarkup(
+    [["🔍 开始匹配", "🌐 同语言匹配"], ["⏭ 换人", "❌ 结束聊天"], ["🚫 屏蔽", "⚠️ 举报"]],
+    resize_keyboard=True
+)
+
 def install(app, db, approved, is_admin):
     waiting = {}
     partners = {}
@@ -42,11 +47,6 @@ def install(app, db, approved, is_admin):
             await tell(ctx, other, "对方已结束聊天。点击开始匹配寻找新伙伴。")
         return other
 
-    keyboard = ReplyKeyboardMarkup(
-        [["🔍 开始匹配", "🌐 同语言匹配"], ["⏭ 换人", "❌ 结束聊天"], ["🚫 屏蔽", "⚠️ 举报"]],
-        resize_keyboard=True
-    )
-
     async def menu(update, ctx):
         await update.effective_message.reply_text(
             "匿名聊天菜单。仅支持文字。不要分享个人信息。对方看不到你的账号，但机器人服务并非端到端加密。", reply_markup=keyboard
@@ -56,7 +56,7 @@ def install(app, db, approved, is_admin):
         uid = update.effective_user.id
         msg = update.effective_message
         if not allowed(uid):
-            await msg.reply_text("请先发送 /start 并等待审核。")
+            await msg.reply_text("账号不可用，请发送 /start 查看状态。")
             return
         if uid in partners:
             await msg.reply_text("你正在聊天，先结束或换人。")
@@ -141,6 +141,9 @@ def install(app, db, approved, is_admin):
     async def relay(update, ctx):
         uid = update.effective_user.id
         msg = update.effective_message
+        if not msg.text or msg.contact:
+            await msg.reply_text("只支持自己输入的文字，请勿发送转发消息或附件。")
+            return
         if msg.text in actions:
             await actions[msg.text](update, ctx)
             return
@@ -150,9 +153,7 @@ def install(app, db, approved, is_admin):
             await msg.reply_text("聊天权限不可用。")
             return
         if other is None:
-            await msg.reply_text("请使用 /menu 开始匹配。")
-        elif not msg.text or msg.forward_origin or msg.contact:
-            await msg.reply_text("仅支持自己输入的文字，不支持转发或附件。")
+            await msg.reply_text("点「🔍 开始匹配」寻找聊天伙伴。", reply_markup=keyboard)
         elif not await tell(ctx, other, msg.text):
             await leave(ctx, uid)
             await msg.reply_text("消息未送达，聊天已结束。")
@@ -160,5 +161,8 @@ def install(app, db, approved, is_admin):
     for command, handler in [("menu", menu), ("find", find), ("same", same_lang),
                              ("next", next_person), ("stop", stop), ("block", block),
                              ("reportpartner", report_partner)]:
-        app.add_handler(CommandHandler(command, handler, filters=filters.ChatType.PRIVATE))
-    app.add_handler(MessageHandler(filters.ChatType.PRIVATE & ~filters.COMMAND, relay))
+        app.add_handler(CommandHandler(command, handler, filters=filters.ChatType.PRIVATE & filters.UpdateType.MESSAGE))
+    app.add_handler(MessageHandler(
+        filters.ChatType.PRIVATE & filters.UpdateType.MESSAGE & ~filters.COMMAND, relay
+    ))
+    return leave
