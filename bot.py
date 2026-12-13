@@ -2,8 +2,7 @@ import hashlib
 import hmac
 import logging
 import os
-import sqlite3
-from contextlib import contextmanager
+from storage import database, initialize
 from datetime import datetime, timezone
 
 from dotenv import load_dotenv
@@ -22,6 +21,7 @@ ADMIN_IDS = {
     int(x.strip()) for x in os.getenv("ADMIN_IDS", "").split(",")
     if x.strip().isdigit()
 }
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 DB_PATH = os.getenv("DB_PATH", "language_chat.db")
 
 logging.basicConfig(
@@ -42,44 +42,14 @@ LANGUAGES = {
     "de": "Deutsch",
 }
 
-@contextmanager
 def db():
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    try:
-        with conn:
-            yield conn
-    finally:
-        conn.close()
+    return database(DATABASE_URL, DB_PATH)
+
 
 def init_db():
     with db() as conn:
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS users (
-                user_id INTEGER PRIMARY KEY,
-                username TEXT,
-                display_name TEXT,
-                language TEXT,
-                approved INTEGER NOT NULL DEFAULT 1,
-                joined_at TEXT NOT NULL
-            )
-        """)
-        # Keep existing profiles and moderation data on upgrades.
-        columns = {r["name"] for r in conn.execute("PRAGMA table_info(users)")}
-        if "gender" not in columns:
-            conn.execute("ALTER TABLE users ADD COLUMN gender TEXT")
-        if "desired_gender" not in columns:
-            conn.execute("ALTER TABLE users ADD COLUMN desired_gender TEXT NOT NULL DEFAULT 'any'")
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS reports (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                reporter_id INTEGER NOT NULL,
-                reported_user_id INTEGER,
-                details TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                status TEXT NOT NULL DEFAULT 'open'
-            )
-        """)
+        initialize(conn)
+
 
 def is_admin(user_id: int) -> bool:
     return user_id in ADMIN_IDS
@@ -329,7 +299,13 @@ def build_app():
 
 
 def main():
-    app = build_app()
+    if (os.getenv("RENDER") == "true" or os.getenv("RENDER_EXTERNAL_URL")) and not DATABASE_URL:
+        raise SystemExit("Render 必须配置 DATABASE_URL，已停止启动以避免写入临时数据库。")
+    try:
+        app = build_app()
+    except Exception as exc:
+        raise SystemExit(f"初始化失败，请检查数据库配置和连接 ({type(exc).__name__})") from None
+    log.info("Storage ready: %s", "PostgreSQL" if DATABASE_URL else "local SQLite")
     log.info("LanguageChatBot auto-registration enabled")
     updates = ["message", "callback_query"]
     external_url = os.getenv("RENDER_EXTERNAL_URL", "").strip().rstrip("/")

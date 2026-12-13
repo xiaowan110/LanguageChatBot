@@ -25,8 +25,19 @@ Telegram 一对一匿名文字聊天机器人。新用户首次私聊即自动�
 
 启动命令为 `python bot.py`。Render Web Service 使用系统提供的 `PORT` 和 `RENDER_EXTERNAL_URL` 启用 HTTPS Webhook。本地未设置该地址时使用轮询。同一机器人仅运行一个实例，避免多个实例相互干扰。
 
-SQLite 默认文件为 `language_chat.db`，可通过 `DB_PATH` 修改。数据库保存用户资料、性别和匹配偏好、账号状态、语言、屏蔽关系和举报，不写入日常对话。等待队列和配对关系仅保存在内存中，重启后需重新匹配。使用临时文件系统时，重新部署或重启可能清空数据库，包括屏蔽和停用记录。
+### Render 与 PostgreSQL
+
+1. 在 Neon 创建独立的空 PostgreSQL 数据库，尽量与 Render 同区。使用 Connect 提供的完整连接串，保留 TLS 参数。连接串包含密码，不能写入 GitHub 或发到聊天里。
+2. 切换前先保存仍可访问的 SQLite 快照。若有备份，先按下节导入。旧实例临时磁盘里的数据不会自动转移到新实例。已经清空且没有备份的资料无法恢复。
+3. 在 Render 的服务设置 Environment 中增加密钥 `DATABASE_URL`，值填 PostgreSQL 连接串，使用仅保存选项，保留已有变量。再部署本版本。缺少连接串时 Render 启动会中止，数据库连接失败也不会回退到临时文件。
+4. 检查日志是否出现 `Storage ready: PostgreSQL`。用测试账号选择性别和筛选偏好，重启后再次发送 `/start`，应直接显示原设置。
+
+数据库保存用户资料、性别和匹配偏好、账号状态、语言、屏蔽关系和举报，不写入日常对话。等待队列和配对关系仅保存在内存中，重启后需重新匹配。本地未设置 `DATABASE_URL` 时使用 SQLite，路径由 `DB_PATH` 指定，默认为 `language_chat.db`。
+
+### 可选的一次性导入
+
+停止旧库写入并使用可信的完整 SQLite 快照。在可访问快照的环境中，将 `DB_PATH` 指向快照，`DATABASE_URL` 指向空的目标数据库，执行 `python migrate_sqlite.py`。导入程序只读原文件，核对行数，遇到已有记录会拒绝覆盖。核实输出后再启动新机器人。请妥善保管备份，勿上传到仓库。
 
 ## 测试
 
-运行 `python -m unittest -v`。测试使用临时数据库、模拟 Telegram API 和本地 Webhook，无需真实机器人密钥，也不会向用户发送消息。
+运行 `python -m unittest -v`。默认使用临时 SQLite。另设 `TEST_PG_URL` 指向专用测试 PostgreSQL 的直连地址可运行完整测试，包括旧库导入。测试会创建和清理随机命名的 schema。不要使用生产连接。Telegram 接口采用模拟响应，不会向实际用户发送消息。

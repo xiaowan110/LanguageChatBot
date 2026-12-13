@@ -1,4 +1,4 @@
-"""Offline integration tests. Use the real PTB dispatcher and temporary SQLite."""
+"""Offline integration tests. Use the real PTB dispatcher and temporary SQLite or an isolated PostgreSQL schema."""
 import json
 import os
 import tempfile
@@ -9,6 +9,29 @@ from telegram import Update
 from telegram.ext import Application
 from telegram.request import HTTPXRequest
 import bot
+import storage
+import psycopg
+import uuid
+from migrate_sqlite import migrate
+
+
+def isolated_database(case):
+    url = os.getenv("TEST_PG_URL")
+    if not url:
+        return ""
+    schema = "bot_test_" + uuid.uuid4().hex
+    with psycopg.connect(url) as conn:
+        conn.execute(f"CREATE SCHEMA {schema}")
+    dsn = psycopg.conninfo.make_conninfo(url, options=f"-csearch_path={schema}")
+
+    def cleanup():
+        storage.pool(dsn).close()
+        storage.pool.cache_clear()
+        with psycopg.connect(url) as conn:
+            conn.execute(f"DROP SCHEMA {schema} CASCADE")
+
+    case.addCleanup(cleanup)
+    return dsn
 
 
 class BotTests(unittest.IsolatedAsyncioTestCase):
@@ -17,14 +40,14 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(folder.cleanup)
         self.enterContext(patch.multiple(
             bot, BOT_TOKEN="123456:LOCAL_TEST_ONLY", ADMIN_IDS={90},
-            DB_PATH=os.path.join(folder.name, "data.db"),
+            DATABASE_URL=isolated_database(self), DB_PATH=os.path.join(folder.name, "data.db"),
         ))
         self.calls, self.errors = [], []
         self.seq = 0
         self.enterContext(patch.object(HTTPXRequest, "do_request", self.fake_api))
         # Existing installations have a zero default for approved.
         with bot.db() as c:
-            c.execute("""CREATE TABLE users (user_id INTEGER PRIMARY KEY, username TEXT,
+            c.execute("""CREATE TABLE users (user_id BIGINT PRIMARY KEY, username TEXT,
                 display_name TEXT, language TEXT, approved INTEGER NOT NULL DEFAULT 0,
                 joined_at TEXT NOT NULL)""")
         self.app = bot.build_app()
@@ -225,8 +248,8 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         await self.pair()
         await self.send(1, "⚠️ 举报")
         with bot.db() as c:
-            self.assertEqual(tuple(c.execute("SELECT reporter_id,reported_user_id FROM reports").fetchone()), (1, 2))
-            self.assertEqual(tuple(c.execute("SELECT owner,target FROM blocks").fetchone()), (1, 2))
+            self.assertEqual(dict(c.execute("SELECT reporter_id,reported_user_id FROM reports").fetchone()), {'reporter_id': 1, 'reported_user_id': 2})
+            self.assertEqual(dict(c.execute("SELECT owner,target FROM blocks").fetchone()), {'owner': 1, 'target': 2})
         self.assertIn("被举报用户ID: 2", (await self.send(90, "/reports"))[0][1])
         await self.send(1, "/find")
         self.assertIn("正在等待", (await self.send(2, "/find"))[0][1])
@@ -264,6 +287,23 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([uid for uid, _ in await self.send(1, text, **extra)], [1])
         self.assertEqual(await self.send(1, "still here"), [(2, "still here")])
 
+    async def test_restart(self):
+        uid = 8100001234
+        await self.profile(uid, "f", "m")
+        await self.send(uid, "选", callback="lang:en")
+        before = dict(bot.get_user(uid))
+        self.assertEqual(before["language"], "en")
+        if bot.DATABASE_URL:
+            storage.pool(bot.DATABASE_URL).close()
+            storage.pool.cache_clear()
+        self.app = bot.build_app()
+        await self.app.initialize()
+        self.addAsyncCleanup(self.app.shutdown)
+        reply = (await self.send(uid, "/start"))[0][1]
+        self.assertNotIn("注册成功", reply)
+        self.assertIn("想匹配 · 男生", reply)
+        self.assertEqual(dict(bot.get_user(uid)), before)
+
     async def test_fresh_database(self):
         with patch.object(bot, "DB_PATH", bot.DB_PATH + ".fresh"):
             bot.init_db()
@@ -287,13 +327,20 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_render_config(self):
         with patch.dict(os.environ, RENDER="true", PORT="15555", RENDER_EXTERNAL_URL="https://test.invalid/"):
-            with patch.object(Application, "run_webhook") as hook:
+            with patch.object(bot, "DATABASE_URL", "configured"), patch.object(
+                bot, "build_app", return_value=self.app
+            ), patch.object(Application, "run_webhook") as hook:
                 bot.main()
                 kwargs = hook.call_args.kwargs
                 self.assertEqual(kwargs["webhook_url"], "https://test.invalid/telegram-webhook")
                 self.assertEqual(kwargs["port"], 15555)
                 self.assertTrue(kwargs["secret_token"])
                 self.assertNotIn(bot.BOT_TOKEN, str(kwargs))
+
+    async def test_render_requires_durable_storage(self):
+        with patch.dict(os.environ, RENDER="true"), patch.object(bot, "DATABASE_URL", ""):
+            with self.assertRaisesRegex(SystemExit, "DATABASE_URL"):
+                bot.main()
 
     async def test_local_webhook(self):
         import asyncio
@@ -319,6 +366,30 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.errors, [])
         finally:
             await updater.stop()
+
+
+
+@unittest.skipUnless(os.getenv("TEST_PG_URL"), "Requires disposable PostgreSQL")
+class ImportTests(unittest.TestCase):
+    def test_import(self):
+        url = isolated_database(self)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = os.path.join(tmp.name, "copy.db")
+        with storage.database("", path) as src:
+            storage.initialize(src)
+            src.execute("INSERT INTO users (user_id, approved, joined_at, gender, desired_gender) VALUES (8100001234,0,'old','m','f')")
+            src.execute("INSERT INTO blocks VALUES (8100001234,2)")
+            src.execute("INSERT INTO reports (id,reporter_id,details,created_at) VALUES (7,8100001234,'test','old')")
+        self.assertEqual(migrate(path, url), {"users":1, "blocks":1, "reports":1})
+        with self.assertRaisesRegex(ValueError, "already"):
+            migrate(path, url)
+        with storage.database(url, None) as dest:
+            storage.initialize(dest)
+            user = dest.execute("SELECT * FROM users").fetchone()
+            self.assertEqual((user["approved"], user["gender"], user["desired_gender"]), (0, "m", "f"))
+            self.assertEqual(dest.execute("SELECT owner FROM blocks").fetchone()["owner"], 8100001234)
+            self.assertEqual(dest.execute("INSERT INTO reports (reporter_id,details,created_at) VALUES (2,'next','now') RETURNING id").fetchone()["id"], 8)
 
 
 if __name__ == "__main__":
