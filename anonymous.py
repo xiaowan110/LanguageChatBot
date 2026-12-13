@@ -44,8 +44,6 @@ def install(app, db, get_user, is_admin):
     partners = {}
     last = {}
     avoid = {}
-    with db() as conn:
-        conn.execute("CREATE TABLE IF NOT EXISTS blocks (owner INTEGER, target INTEGER, PRIMARY KEY(owner,target))")
 
     def allowed(row):
         return row is not None and (row["approved"] or is_admin(row["user_id"]))
@@ -209,7 +207,7 @@ def install(app, db, get_user, is_admin):
             await update.effective_message.reply_text("没有可屏蔽的对象。")
             return
         with db() as conn:
-            conn.execute("INSERT OR IGNORE INTO blocks VALUES (?,?)", (uid, other))
+            conn.execute("INSERT INTO blocks (owner,target) VALUES (?,?) ON CONFLICT(owner,target) DO NOTHING", (uid, other))
         await leave(ctx, uid)
         await update.effective_message.reply_text("已屏蔽，不再匹配该用户。")
 
