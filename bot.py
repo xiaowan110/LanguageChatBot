@@ -1,3 +1,4 @@
+import growth
 import hashlib
 import hmac
 import logging
@@ -49,6 +50,7 @@ def db():
 def init_db():
     with db() as conn:
         initialize(conn)
+        growth.setup(conn)
 
 
 def is_admin(user_id: int) -> bool:
@@ -76,19 +78,23 @@ async def register_private(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if row is None or (row["username"], row["display_name"]) != (user.username, user.full_name):
         # Specify approved explicitly because older databases default to 0.
         with db() as conn:
-            conn.execute("""
+            inserted = conn.execute("""
                 INSERT INTO users (user_id, username, display_name, approved, joined_at)
                 VALUES (?, ?, ?, 1, ?)
-                ON CONFLICT(user_id) DO UPDATE SET
-                    username=excluded.username,
-                    display_name=excluded.display_name
+                ON CONFLICT(user_id) DO NOTHING
             """, (user.id, user.username, user.full_name, datetime.now(timezone.utc).isoformat()))
+            if inserted.rowcount:
+                growth.record_source(conn, user.id, update.message.text)
+            else:
+                conn.execute("UPDATE users SET username=?,display_name=? WHERE user_id=?",
+                             (user.username,user.full_name,user.id))
         row = get_user(user.id)
     if not row["approved"] and not is_admin(user.id):
         await update.message.reply_text(
             f"此账号已停用。如需恢复，请联系管理员。你的 ID 为 {user.id}。"
         )
         raise ApplicationHandlerStop
+    growth.touch(db, user.id)
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -96,14 +102,16 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not profile["gender"]:
         await ask_gender(update.message, "注册成功！")
         return
+    with db() as conn:
+        live = growth.online(conn)
     text = (
-        profile_summary(profile) + "\n"
+        live + "\n" + profile_summary(profile) + "\n"
         "点击「🔍 开始匹配」找人，或先用 /language 选语言，再点「🌐 同语言匹配」。\n"
         "仅支持文字。对方看不到你的账号。聊天并非端到端加密，请勿发送个人信息。"
     )
     if is_admin(update.effective_user.id):
         text += (
-            "\n\n管理员命令\n/users 查看成员\n/reject 用户ID 暂停账号"
+            "\n\n管理员命令\n/stats 数据统计\n/promo 渠道名 生成推广链接\n/users 查看成员\n/reject 用户ID 暂停账号"
             "\n/approve 用户ID 恢复账号\n/reports 查看举报"
         )
     await update.message.reply_text(text, reply_markup=keyboard)
@@ -111,6 +119,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
+        "/invite 邀请好友 · /online 活跃人数 · /topic 每日话题\n"
         "/start 注册或查看设置\n/menu 显示菜单\n"
         "/gender 设置我的性别\n/filter 按性别筛选\n"
         "/find 随机匹配\n/language 选择语言\n/same 同语言匹配\n"
@@ -148,6 +157,7 @@ async def language_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not approved(user_id) and not is_admin(user_id):
         await query.edit_message_text("账号不可用，请私聊发送 /start 查看状态。")
         return
+    growth.touch(db, user_id)
     with db() as conn:
         conn.execute("UPDATE users SET language=? WHERE user_id=?", (code, user_id))
     await query.edit_message_text(f"语言已设置为{LANGUAGES[code]}。点击「🌐 同语言匹配」或发送 /same。")
@@ -292,7 +302,7 @@ def build_app():
     app.add_handler(CommandHandler("approve", approve_cmd, filters=filters.ChatType.PRIVATE & filters.UpdateType.MESSAGE))
     app.add_handler(CommandHandler("reject", reject_cmd, filters=filters.ChatType.PRIVATE & filters.UpdateType.MESSAGE))
     app.add_handler(CommandHandler("reports", reports_cmd, filters=filters.ChatType.PRIVATE & filters.UpdateType.MESSAGE))
-    app.bot_data["leave_chat"] = install(app, db, get_user, is_admin)
+    app.bot_data["leave_chat"] = install(app, db, get_user, is_admin, send_lines)
     app.add_handler(MessageHandler(filters.ChatType.GROUPS & ~filters.COMMAND, group_guard))
     app.add_error_handler(error_handler)
     return app

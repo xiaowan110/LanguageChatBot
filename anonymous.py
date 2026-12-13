@@ -1,3 +1,4 @@
+import growth
 import random
 from datetime import datetime, timezone
 
@@ -7,7 +8,8 @@ from telegram.error import TelegramError
 
 keyboard = ReplyKeyboardMarkup(
     [["🔍 开始匹配", "🌐 同语言匹配"], ["👤 我的性别", "🎯 性别筛选"],
-     ["⏭ 换人", "❌ 结束聊天"], ["🚫 屏蔽", "⚠️ 举报"]],
+     ["⏭ 换人", "❌ 结束聊天"], ["🚫 屏蔽", "⚠️ 举报"],
+     ["💬 每日话题", "🟢 活跃人数", "🎁 邀请好友"]],
     resize_keyboard=True
 )
 
@@ -39,8 +41,7 @@ async def ask_gender(msg, intro=""):
     )
 
 
-def install(app, db, get_user, is_admin):
-    waiting = {}
+def install(app, db, get_user, is_admin, send_lines):
     partners = {}
     last = {}
     avoid = {}
@@ -48,9 +49,11 @@ def install(app, db, get_user, is_admin):
     def allowed(row):
         return row is not None and (row["approved"] or is_admin(row["user_id"]))
 
-    def blocked(a, b):
+    extra = growth.commands(db, is_admin, partners, send_lines)
+
+    def dequeue(uid):
         with db() as conn:
-            return conn.execute("SELECT 1 FROM blocks WHERE (owner=? AND target=?) OR (owner=? AND target=?)", (a,b,b,a)).fetchone() is not None
+            conn.execute("DELETE FROM waitlist WHERE uid=?", (uid,))
 
     async def tell(ctx, uid, message):
         try:
@@ -60,7 +63,7 @@ def install(app, db, get_user, is_admin):
             return False
 
     async def leave(ctx, uid):
-        waiting.pop(uid, None)
+        dequeue(uid)
         other = partners.pop(uid, None)
         if other is not None:
             partners.pop(other, None)
@@ -75,8 +78,10 @@ def install(app, db, get_user, is_admin):
         if row["gender"] not in GENDERS:
             await ask_gender(msg)
             return
+        with db() as conn:
+            live = growth.online(conn)
         await msg.reply_text(
-            profile_summary(row) + "\n点「🔍 开始匹配」找人，或先用 /language 选语言再同语言匹配。"
+            live + "\n" + profile_summary(row) + "\n点「🔍 开始匹配」找人，或先用 /language 选语言再同语言匹配。"
             "\n仅支持文字。聊天并非端到端加密，请勿发送个人信息。", reply_markup=keyboard
         )
 
@@ -104,6 +109,7 @@ def install(app, db, get_user, is_admin):
         if not allowed(row):
             await query.answer("请先发送 /start 查看账号状态。", show_alert=True)
             return
+        growth.touch(db, uid)
         key, value = query.data.split(":", 1)
         own = key == "gender"
         if value not in (GENDERS if own else PREFERENCES):
@@ -129,8 +135,11 @@ def install(app, db, get_user, is_admin):
         if uid in partners:
             saved += "。下次匹配生效，当前聊天不受影响"
         await query.edit_message_text(saved + "。")
-        if uid in waiting:
-            await match(update, ctx, waiting[uid])
+        with db() as conn:
+            entry = conn.execute("SELECT same_lang FROM waitlist WHERE uid=? AND since>?",
+                                 (uid, growth.now()-growth.TTL)).fetchone()
+        if entry:
+            await match(update, ctx, bool(entry["same_lang"]))
         elif uid not in partners:
             await menu(update, ctx)
 
@@ -151,35 +160,47 @@ def install(app, db, get_user, is_admin):
         if same and not lang:
             await msg.reply_text("请先使用 /language 选择语言。")
             return
-        waiting.pop(uid, None)
-        candidates = []
-        for other, same_other in list(waiting.items()):
-            candidate = get_user(other)
+        with db() as conn:
+            requested, rows = growth.queue(conn, uid, same, avoid.get(uid))
+        random.shuffle(rows)
+        notice = "🔔 匹配成功！现在可以发送文字。\n" + growth.topic()
+        for candidate in rows:
+            other = candidate["user_id"]
             if not allowed(candidate) or candidate["gender"] not in GENDERS:
-                waiting.pop(other, None)
                 continue
-            if not compatible(me, candidate) or blocked(uid, other):
+            if not compatible(me, candidate) or avoid.get(uid) == other:
                 continue
-            if avoid.get(uid) == other or avoid.get(other) == uid:
+            if (same or candidate["same_lang"]) and (not lang or candidate["language"] != lang):
                 continue
-            if (same or same_other) and (not lang or candidate["language"] != lang):
+            # Claim both queue entries before notifying either side. A restart
+            # must never match a previously notified user with a stranger.
+            with db() as conn:
+                taken = conn.execute("DELETE FROM waitlist WHERE uid=? AND since>?",
+                                     (other, growth.now()-growth.TTL))
+                if not taken.rowcount:
+                    continue
+                conn.execute("DELETE FROM waitlist WHERE uid=?", (uid,))
+            if not await tell(ctx, other, notice):
+                with db() as conn:
+                    conn.execute("""INSERT INTO waitlist(uid,same_lang,since,requested,avoid)
+                        VALUES(?,?,?,?,?) ON CONFLICT(uid) DO NOTHING""",
+                        (uid,int(same),growth.now(),requested,avoid.get(uid)))
                 continue
-            candidates.append(other)
-        random.shuffle(candidates)
-        for other in candidates:
-            waiting.pop(other, None)
-            if await tell(ctx, other, "匹配成功！现在可以发送文字。"):
-                if await tell(ctx, uid, "匹配成功！现在可以发送文字。"):
-                    avoid.pop(uid, None)
-                    avoid.pop(other, None)
-                    partners[uid] = other
-                    partners[other] = uid
-                    return
+            if not await tell(ctx, uid, notice):
                 await tell(ctx, other, "匹配中断，请重新匹配。")
                 return
-        waiting[uid] = same
+            avoid.pop(uid, None)
+            avoid.pop(other, None)
+            partners[uid] = other
+            partners[other] = uid
+            with db() as conn:
+                growth.bump(conn, requested, successes=1)
+                growth.bump(conn, candidate["requested"], successes=1)
+                growth.bump(conn, str(growth.day()), pairs=1)
+            return
         target = PREFERENCES[me["desired_gender"]]
-        await msg.reply_text(f"正在等待聊天伙伴（性别 · {target}）。点击结束聊天可取消。", reply_markup=keyboard)
+        await msg.reply_text(f"正在等待聊天伙伴（性别 · {target}）。可以离开页面，匹配成功会发消息提醒。"
+                             "排队有效期 1 小时，发送 /stop 可取消。", reply_markup=keyboard)
 
     async def find(update, ctx):
         avoid.pop(update.effective_user.id, None)
@@ -226,6 +247,12 @@ def install(app, db, get_user, is_admin):
     actions = {"👤 我的性别": gender_cmd, "🎯 性别筛选": filter_cmd,
                "🔍 开始匹配": find, "🌐 同语言匹配": same_lang, "⏭ 换人": next_person,
                "❌ 结束聊天": stop, "🚫 屏蔽": block, "⚠️ 举报": report_partner}
+
+    actions.update({"🎁 邀请好友": extra["invite"], "🟢 活跃人数": extra["online"],
+                    "💬 每日话题": extra["topic"]})
+    for command, handler in extra.items():
+        app.add_handler(CommandHandler(command, handler,
+                        filters=filters.ChatType.PRIVATE & filters.UpdateType.MESSAGE))
 
     async def relay(update, ctx):
         uid = update.effective_user.id

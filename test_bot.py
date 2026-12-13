@@ -287,6 +287,86 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([uid for uid, _ in await self.send(1, text, **extra)], [1])
         self.assertEqual(await self.send(1, "still here"), [(2, "still here")])
 
+    async def test_invite_first_registration_only(self):
+        invite = (await self.send(1, "/invite"))[0][1]
+        self.assertIn("https://t.me/local_test_bot?start=", invite)
+        code = invite.split("?start=")[1]
+        self.assertEqual((await self.send(1, "🎁 邀请好友"))[0][1], invite)
+        for uid in [1, 2, 2]:
+            await self.send(uid, "/start " + code)
+        await self.send(3, "/start bogus")
+        await self.send(3, "/start " + code)
+        self.assertIn("已邀请 1 位", (await self.send(1, "/invite"))[0][1])
+        self.assertIn("好友邀请 · 1 / 1", (await self.send(90, "/stats"))[0][1])
+
+    async def test_campaign_permissions(self):
+        for cmd in ("/stats", "/promo 树洞群"):
+            self.assertIn("仅管理员", (await self.send(11, cmd))[0][1])
+        self.assertIn("用法", (await self.send(90, "/promo"))[0][1])
+        campaign = (await self.send(90, "/promo 树洞群"))[0][1].split("?start=")[1]
+        await self.send(42, "/start " + campaign)
+        self.assertIn("树洞群 · 1 / 1", (await self.send(90, "/stats"))[0][1])
+        self.assertIn(campaign, (await self.send(90, "/promo 树洞群"))[0][1])
+
+    async def test_online_and_expiry(self):
+        with patch("growth.now", return_value=10000):
+            await self.profile(1)
+            await self.send(1, "/find")
+            self.assertIn("活跃 2 人 · 排队 1 人", (await self.send(2, "/online"))[0][1])
+        with patch("growth.now", return_value=10301):
+            self.assertIn("活跃 1 人 · 排队 1 人", (await self.send(2, "🟢 活跃人数"))[0][1])
+        with patch("growth.now", return_value=13601):
+            await self.profile(2)
+            self.assertIn("正在等待", (await self.send(2, "/find"))[0][1])
+            await self.send(2, "/stop")
+            self.assertIn("排队 0 人", (await self.send(2, "/online"))[0][1])
+
+    async def test_restart_notification_and_stats(self):
+        await self.profile(1)
+        await self.send(1, "/find")
+        await self.send(1, "/find")
+        self.app = bot.build_app()
+        await self.app.initialize()
+        self.addAsyncCleanup(self.app.shutdown)
+        await self.profile(2)
+        replies = await self.send(2, "/find")
+        self.assertEqual({u for u,t in replies if "🔔 匹配成功" in t and "今日话题" in t}, {1,2})
+        stats = (await self.send(90, "/stats"))[0][1]
+        self.assertIn("100.0%（2/2）", stats)
+        self.assertIn("今日配成 1 对", stats)
+        self.assertIn("聊天中 1 对", stats)
+        for cmd in ("/topic","💬 每日话题","🎁 邀请好友","🟢 活跃人数"):
+            self.assertEqual([u for u,t in await self.send(2, cmd)], [2])
+
+    async def test_day_rollover(self):
+        from datetime import date
+        with patch("growth.day",return_value=date(2026,12,12)):
+            await self.profile(1)
+            await self.send(1, "/find")
+            first = await self.send(1, "/topic")
+        with patch("growth.day",return_value=date(2026,12,13)):
+            self.assertNotEqual(first, await self.send(1, "/topic"))
+            await self.profile(2)
+            await self.send(2, "/find")
+            self.assertIn("100.0%（1/1）", (await self.send(90,"/stats"))[0][1])
+
+    async def test_unreachable_waiter(self):
+        from telegram.error import Forbidden
+        from telegram.ext import ExtBot
+        await self.profile(1)
+        await self.profile(2)
+        await self.send(1, "/find")
+        original = ExtBot.send_message
+        async def unavailable(instance,*args,**kwargs):
+            if args and args[0] == 1:
+                raise Forbidden("unreachable")
+            return await original(instance,*args,**kwargs)
+        with patch.object(ExtBot, "send_message", unavailable):
+            self.assertIn("正在等待", (await self.send(2, "/find"))[0][1])
+        self.assertIn("0.0%（0/2）", (await self.send(90,"/stats"))[0][1])
+        await self.profile(3)
+        self.assertEqual({u for u,t in await self.send(3,"/find")}, {2,3})
+
     async def test_restart(self):
         uid = 8100001234
         await self.profile(uid, "f", "m")
